@@ -1,0 +1,95 @@
+# CI for the AIMS workspace (CLAUDE.md rule 10): typecheck, lint, unit + integration, build, e2e.
+# Unit/integration tests use in-process PGlite, so they need no database service.
+# E2E runs `next dev` against a throwaway Postgres container, migrated and seeded with fictional data.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Typecheck, lint, test, build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4 # reads the pnpm version from package.json "packageManager"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm lint
+      - run: pnpm format:check
+      - run: pnpm test
+      - name: Migrations match the schema
+        # If someone changed src/server/db/schema without running `pnpm db:generate`, this produces
+        # a new migration file and fails the job.
+        run: |
+          pnpm db:check
+          pnpm db:generate
+          if [ -n "$(git status --porcelain drizzle)" ]; then
+            echo "::error::Schema changed without a migration. Run pnpm db:generate and commit drizzle/."
+            git status --porcelain drizzle
+            exit 1
+          fi
+      - run: pnpm build
+        env:
+          # Build-time placeholders only. Real values live in Vercel's encrypted env settings.
+          DATABASE_URL: postgres://placeholder:placeholder@localhost:5432/placeholder
+          BETTER_AUTH_SECRET: ci-build-placeholder-secret-not-used-at-runtime
+          BETTER_AUTH_URL: http://localhost:3000
+
+  e2e:
+    name: End-to-end (Playwright)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: check
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: aims
+          POSTGRES_PASSWORD: aims
+          POSTGRES_DB: aims_e2e
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U aims" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgres://aims:aims@localhost:5432/aims_e2e
+      DATABASE_URL_DIRECT: postgres://aims:aims@localhost:5432/aims_e2e
+      BETTER_AUTH_SECRET: ci-e2e-secret-only-for-the-throwaway-database
+      BETTER_AUTH_URL: http://localhost:3100
+      GOOGLE_CLIENT_ID: ci-placeholder
+      GOOGLE_CLIENT_SECRET: ci-placeholder
+      CRON_SECRET: ci-cron-secret
+      VOTER_HASH_SECRET: ci-voter-hash-secret
+      ENABLE_DEV_LOGIN: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: pnpm db:migrate
+      - run: pnpm db:seed --reset --yes
+      - run: pnpm test:e2e
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-report
+          path: playwright-report/
+          retention-days: 7

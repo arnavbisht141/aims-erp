@@ -1,0 +1,9 @@
+pnpm-lock.yaml
+drizzle/
+.next/
+.pglite/
+test-results/
+playwright-report/
+# Prose (the handoff pack, README, CLAUDE.md) is formatted by hand.
+*.md
+docs/
